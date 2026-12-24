@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Live Flight Radar &amp; ADS-B Telemetry</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    body { font-family: 'Inter', sans-serif; }
+    .mono { font-family: 'JetBrains Mono', monospace; }
+    #map { height: 520px; width: 100%; border-radius: 0.75rem; }
+    .plane-icon { background: transparent; border: none; }
+    .leaflet-popup-content-wrapper { background: #18181b; color: #f4f4f5; border: 1px solid #3f3f46; border-radius: 0.75rem; }
+    .leaflet-popup-tip { background: #18181b; }
+  </style>
+</head>
+<body class="bg-zinc-950 text-zinc-100 min-h-screen">
+  <div class="max-w-6xl mx-auto px-5 py-8">
+    <!-- Header -->
+    <header class="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 border-b border-zinc-800 pb-5">
+      <div>
+        <p class="mono text-xs uppercase tracking-widest text-amber-400">ADS-B 1090 MHz • Live Air Traffic Telemetry</p>
+        <h1 class="text-2xl sm:text-3xl font-bold mt-1">Live Flight Radar</h1>
+        <p class="text-zinc-400 text-sm mt-1">Real-time aircraft tracking over Gujarat &amp; Western India (OpenSky Network API).</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <span id="feedBadge" class="mono rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-400">
+          CONNECTING...
+        </span>
+        <button id="refreshBtn" class="rounded-lg bg-amber-500 hover:bg-amber-400 px-4 py-1.5 text-xs font-semibold text-zinc-950 transition">
+          Refresh Now
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Grid -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 mt-6">
+      <!-- Map -->
+      <div class="lg:col-span-8 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3">
+        <div id="map"></div>
+      </div>
+
+      <!-- Telemetry Sidebar -->
+      <div class="lg:col-span-4 flex flex-col gap-4">
+        <div class="grid grid-cols-2 gap-3">
+          <div class="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
+            <p class="mono text-[10px] uppercase tracking-wider text-zinc-400">Tracked Aircraft</p>
+            <p id="countVal" class="mono text-2xl font-bold text-amber-400 mt-1">0</p>
+          </div>
+          <div class="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
+            <p class="mono text-[10px] uppercase tracking-wider text-zinc-400">Avg Altitude</p>
+            <p id="avgAltVal" class="mono text-2xl font-bold text-sky-400 mt-1">-- ft</p>
+          </div>
+        </div>
+
+        <!-- Flight List -->
+        <div class="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 flex-1 flex flex-col overflow-hidden max-h-[430px]">
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="text-sm font-semibold text-zinc-200">Active Callsigns</h2>
+            <span id="updatedAt" class="mono text-[10px] text-zinc-500">--:--:--</span>
+          </div>
+          <div id="flightList" class="space-y-2 overflow-y-auto pr-1 flex-1 mono text-xs"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Initialize Dark Radar Map centered on Gujarat / Rajkot
+    const map = L.map('map', { zoomControl: true }).setView([22.3, 70.8], 6);
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      attribution: '&copy; OpenStreetMap &copy; CARTO',
+      maxZoom: 18
+    }).addTo(map);
+
+    // Rajkot reference marker
+    L.circleMarker([22.3039, 70.8022], {
+      radius: 5, color: '#38bdf8', fillColor: '#38bdf8', fillOpacity: 0.9
+    }).addTo(map).bindTooltip('Rajkot (VARK)', { direction: 'top' });
+
+    const markersLayer = L.layerGroup().addTo(map);
+    const feedBadge = document.getElementById('feedBadge');
+    const flightList = document.getElementById('flightList');
+
+    // Bounding box: Western India / Gujarat region
+    const LAMIN = 18.0, LAMAX = 26.0, LOMIN = 67.0, LOMAX = 75.5;
+
+    function planeIcon(heading) {
+      return L.divIcon({
+        className: 'plane-icon',
+        html: `<svg width="24" height="24" viewBox="0 0 24 24" style="transform: rotate(${heading || 0}deg); filter: drop-shadow(0 0 4px rgba(245,158,11,0.7));">
+                 <path d="M12 2L14 9L21 13V15L14 13L14 19L16 20.5V22L12 21L8 22V20.5L10 19L10 13L3 15V13L10 9L12 2Z" fill="#f59e0b"/>
+               </svg>`,
+        iconSize: [24, 24],
+        iconAnchor: [12, 12]
+      });
+    }
+
+    function getFallbackFlights() {
+      const demo = [
+        { callsign: 'IGO642', lat: 22.85, lon: 71.95, altFt: 34000, speedKts: 452, heading: 235 },
+        { callsign: 'AIC481', lat: 21.12, lon: 72.42, altFt: 31500, speedKts: 438, heading: 15 },
+        { callsign: 'SEJ924', lat: 22.15, lon: 70.12, altFt: 28000, speedKts: 410, heading: 65 },
+        { callsign: 'AKJ112', lat: 23.45, lon: 72.60, altFt: 36000, speedKts: 465, heading: 195 },
+        { callsign: 'IGO219', lat: 19.80, lon: 72.10, altFt: 24500, speedKts: 392, heading: 345 },
+        { callsign: 'VTI807', lat: 21.95, lon: 73.15, altFt: 33000, speedKts: 448, heading: 300 }
+      ];
+      return demo.map(f => ({
+        ...f,
+        lat: f.lat + (Math.random() - 0.5) * 0.15,
+        lon: f.lon + (Math.random() - 0.5) * 0.15
+      }));
+    }
+
+    function renderFlights(flights, isLive) {
+      markersLayer.clearLayers();
+      document.getElementById('countVal').textContent = flights.length;
+      document.getElementById('updatedAt').textContent = new Date().toLocaleTimeString();
+
+      if (isLive) {
+        feedBadge.textContent = 'LIVE OPENSKY ADS-B';
+        feedBadge.className = 'mono rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-400';
+      } else {
+        feedBadge.textContent = 'DEMO TELEMETRY (API BUSY)';
+        feedBadge.className = 'mono rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-400';
+      }
+
+      const avgAlt = flights.length
+        ? Math.round(flights.reduce((s, f) => s + f.altFt, 0) / flights.length)
+        : 0;
+      document.getElementById('avgAltVal').textContent = `${avgAlt.toLocaleString()} ft`;
+
+      flightList.innerHTML = '';
+      flights.forEach(f => {
+        const marker = L.marker([f.lat, f.lon], { icon: planeIcon(f.heading) }).addTo(markersLayer);
+        marker.bindPopup(`
+          <div class="mono text-xs space-y-1">
+            <div class="text-sm font-bold text-amber-400">${f.callsign}</div>
+            <div>Alt: <span class="text-white">${f.altFt.toLocaleString()} ft</span></div>
+            <div>Speed: <span class="text-white">${f.speedKts} kts</span></div>
+            <div>Heading: <span class="text-white">${Math.round(f.heading)}°</span></div>
+            <div class="text-zinc-400">${f.lat.toFixed(3)}, ${f.lon.toFixed(3)}</div>
+          </div>
+        `);
+
+        const card = document.createElement('button');
+        card.className = 'w-full text-left rounded-lg border border-zinc-800 bg-zinc-950/70 hover:border-amber-500/60 p-2.5 transition';
+        card.innerHTML = `
+          <div class="flex justify-between items-center">
+            <span class="font-bold text-amber-400">${f.callsign}</span>
+            <span class="text-sky-400">${f.altFt.toLocaleString()} ft</span>
+          </div>
+          <div class="flex justify-between text-[10px] text-zinc-400 mt-1">
+            <span>SPD: ${f.speedKts} kts</span>
+            <span>HDG: ${Math.round(f.heading)}°</span>
+          </div>
+        `;
+        card.addEventListener('click', () => {
+          map.flyTo([f.lat, f.lon], 8, { duration: 0.8 });
+          marker.openPopup();
+        });
+        flightList.appendChild(card);
+      });
+    }
+
+    async function fetchFlights() {
+      feedBadge.textContent = 'FETCHING...';
+      try {
+        const url = `https://opensky-network.org/api/states/all?lamin=${LAMIN}&lomin=${LOMIN}&lamax=${LAMAX}&lomax=${LOMAX}`;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('OpenSky unavailable');
+        const data = await res.json();
+        const states = (data.states || []).slice(0, 40);
+        const flights = states
+          .filter(s => s[5] !== null && s[6] !== null)
+          .map(s => ({
+            callsign: (s[1] || 'N/A').trim() || 'UNKNOWN',
+            lon: s[5],
+            lat: s[6],
+            altFt: Math.round((s[7] || 0) * 3.28084),
+            speedKts: Math.round((s[9] || 0) * 1.94384),
+            heading: s[10] || 0
+          }));
+        if (flights.length > 0) renderFlights(flights, true);
+        else renderFlights(getFallbackFlights(), false);
+      } catch (err) {
+        renderFlights(getFallbackFlights(), false);
+      }
+    }
+
+    document.getElementById('refreshBtn').addEventListener('click', fetchFlights);
+    fetchFlights();
+    setInterval(fetchFlights, 30000); // Auto-refresh every 30s
+  </script>
+</body>
+</html>
